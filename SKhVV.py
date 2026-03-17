@@ -8,7 +8,7 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 # --- НАСТРОЙКИ ---
 API_TOKEN = '8751988721:AAGQnSsHfCC2GQwPfy_st-MVtfssG8Zecso'
-COOLDOWN_LOOT = 10 * 600
+COOLDOWN_LOOT = 10 * 60
 COOLDOWN_BONUS = 24 * 3600
 WORKER_PRICE = 1000  
 WORKER_PROFIT = 100  
