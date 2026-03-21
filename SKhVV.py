@@ -5,6 +5,8 @@ import sqlite3
 from aiogram import Bot, Dispatcher, F, types
 from aiogram.filters import Command, CommandObject
 from aiogram.utils.keyboard import InlineKeyboardBuilder
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
 
 # --- НАСТРОЙКИ ---
 API_TOKEN = '8751988721:AAGQnSsHfCC2GQwPfy_st-MVtfssG8Zecso'
@@ -16,7 +18,11 @@ WORKER_PROFIT = 100
 bot = Bot(token=API_TOKEN)
 dp = Dispatcher()
 
-# --- СПИСОК ПОДАРКОВ (ТЕПЕРЬ ПО ID) И КОМПЛИМЕНТОВ ---
+# --- СОСТОЯНИЯ (FSM) ---
+class HireState(StatesGroup):
+    waiting_for_amount = State()
+
+# --- СПИСОК ПОДАРКОВ И КОМПЛИМЕНТОВ ---
 GIFTS = {
     "1": {"price": 699, "profit": 50, "emoji": "📱", "name": "Айфон"},
     "2": {"price": 300, "profit": 20, "emoji": "💻", "name": "МакБук"},
@@ -52,7 +58,6 @@ def init_db():
         cur.execute("ALTER TABLE users ADD COLUMN partner_id INTEGER DEFAULT 0")
     except: pass
     
-    # Таблица для инвентаря подарков
     cur.execute('''CREATE TABLE IF NOT EXISTS inventory 
                   (user_id INTEGER, item TEXT, amount INTEGER DEFAULT 0)''')
     conn.commit()
@@ -207,18 +212,69 @@ async def cmd_loot(m: types.Message):
 async def business(m: types.Message):
     u = get_user(m.from_user)
     gift_profit, _ = get_inventory_profit(m.from_user.id)
-    gift_profit = min(400, gift_profit) # Лимит дохода от подарков
+    gift_profit = min(400, gift_profit)
     
-    await m.reply(f"🏢 <b>Бизнес и Акктивы</b>\n👥 Рабочих: {u[3]} (Доход: {u[3]*WORKER_PROFIT}$/ч)\n🎁 Прибыль с подарков: {gift_profit}$/ч\n\n💰 <b>Общий доход: {(u[3]*WORKER_PROFIT) + gift_profit}$/час</b>\n\n/hire - Нанять рабочего (1000$)\n/collect - Собрать прибыль", parse_mode="HTML")
+    await m.reply(f"🏢 <b>Бизнес и Активы</b>\n👥 Рабочих: {u[3]} (Доход: {u[3]*WORKER_PROFIT}$/ч)\n🎁 Прибыль с подарков: {gift_profit}$/ч\n\n💰 <b>Общий доход: {(u[3]*WORKER_PROFIT) + gift_profit}$/час</b>\n\n/hire - Нанять рабочего\n/collect - Собрать прибыль", parse_mode="HTML")
 
 @dp.message(Command("hire"))
-async def hire(m: types.Message):
+async def hire_start(m: types.Message, command: CommandObject, state: FSMContext):
     u = get_user(m.from_user)
-    if u[0] < WORKER_PRICE: return await m.reply("❌ Мало денег!")
+    max_workers = u[0] // WORKER_PRICE
+    
+    # Если написали сразу с аргументом, например /hire 10
+    if command.args and command.args.isdigit():
+        amount = int(command.args)
+        if amount <= 0:
+            return await m.reply("❌ Количество должно быть больше нуля!")
+        total_price = amount * WORKER_PRICE
+        if u[0] < total_price:
+            return await m.reply(f"❌ Не хватает денег! На {amount} рабочих нужно {total_price}$.\nТы можешь купить максимум <b>{max_workers}</b> шт.", parse_mode="HTML")
+        
+        conn = sqlite3.connect('loot.db'); cur = conn.cursor()
+        cur.execute("UPDATE users SET exp = exp - ?, workers = workers + ? WHERE id = ?", (total_price, amount, m.from_user.id))
+        conn.commit(); conn.close()
+        return await m.reply(f"✅ Успешно! Ты нанял <b>{amount}</b> рабочих за <b>{total_price}$</b>.", parse_mode="HTML")
+
+    # Если просто /hire
+    if max_workers < 1:
+        return await m.reply(f"❌ У тебя нет денег даже на одного рабочего!\nОдин рабочий стоит <b>{WORKER_PRICE}$</b>.", parse_mode="HTML")
+    
+    text = (
+        f"👷 <b>Найм рабочих</b>\n\n"
+        f"Твой баланс: <b>{u[0]}$</b>\n"
+        f"Цена за одного: <b>{WORKER_PRICE}$</b>\n"
+        f"Доступно для найма: <b>{max_workers} шт.</b>\n\n"
+        f"✍️ <i>Напиши в чат количество рабочих, которое хочешь купить (или напиши 'отмена'):</i>"
+    )
+    await m.reply(text, parse_mode="HTML")
+    await state.set_state(HireState.waiting_for_amount)
+
+@dp.message(HireState.waiting_for_amount)
+async def hire_process(m: types.Message, state: FSMContext):
+    if m.text.lower() == 'отмена':
+        await state.clear()
+        return await m.reply("❌ Покупка рабочих отменена.")
+    
+    if not m.text.isdigit():
+        return await m.reply("❌ Пожалуйста, введи просто число (например, 10) или напиши 'отмена'.")
+        
+    amount = int(m.text)
+    if amount <= 0:
+        return await m.reply("❌ Количество должно быть больше нуля!")
+        
+    u = get_user(m.from_user)
+    total_price = amount * WORKER_PRICE
+    
+    if u[0] < total_price:
+        max_workers = u[0] // WORKER_PRICE
+        return await m.reply(f"❌ Не хватает денег! На {amount} рабочих нужно {total_price}$.\nТы можешь купить максимум <b>{max_workers}</b> шт.", parse_mode="HTML")
+        
     conn = sqlite3.connect('loot.db'); cur = conn.cursor()
-    cur.execute("UPDATE users SET exp = exp - ?, workers = workers + 1 WHERE id = ?", (WORKER_PRICE, m.from_user.id))
+    cur.execute("UPDATE users SET exp = exp - ?, workers = workers + ? WHERE id = ?", (total_price, amount, m.from_user.id))
     conn.commit(); conn.close()
-    await m.reply("👷 Рабочий нанят!")
+    
+    await state.clear()
+    await m.reply(f"✅ Успешно! Ты нанял <b>{amount}</b> рабочих за <b>{total_price}$</b>.\nТеперь они принесут тебе больше прибыли!", parse_mode="HTML")
 
 @dp.message(Command("collect"))
 async def collect(m: types.Message):
@@ -227,7 +283,7 @@ async def collect(m: types.Message):
     if hrs < 1: return await m.reply("⏳ Копим минимум час!")
     
     gift_profit, _ = get_inventory_profit(m.from_user.id)
-    gift_profit = min(400, gift_profit) # Ограничение дохода в 400$
+    gift_profit = min(400, gift_profit) 
     
     w_profit = hrs * u[3] * WORKER_PROFIT
     g_profit = hrs * gift_profit
@@ -317,7 +373,6 @@ async def action(m, e, t_txt):
     target = m.reply_to_message.from_user.first_name if m.reply_to_message else (m.text.split()[1] if len(m.text.split()) > 1 else "воздух")
     await m.reply(f"<b>{m.from_user.first_name}</b> {e} {t_txt} <b>{target}</b>", parse_mode="HTML")
 
-# Команды (старые)
 @dp.message(Command("hug"))
 async def hug(m: types.Message): await action(m, "🫂", "обнял(а)")
 @dp.message(Command("kiss"))
@@ -327,7 +382,6 @@ async def slap(m: types.Message): await action(m, "👊", "дал(а) леща")
 @dp.message(Command("fuck"))
 async def fuck(m: types.Message): await action(m, "🔞", "оттрахал(а)")
 
-# Новые текстовые РПГ триггеры (без слэша)
 @dp.message(F.text.lower().in_({"поцеловать", "кусь", "оттрахать", "куни", "минет", "ласкать щеку"}))
 async def text_rpg(m: types.Message):
     actions = {
@@ -385,15 +439,4 @@ async def mi_cb(c: types.CallbackQuery):
         kb = InlineKeyboardBuilder()
         for i in range(25): kb.button(text="❓" if i not in g["o"] else ("💣" if g["f"][i] else "✅"), callback_data=f"mi_{i}")
         await c.message.edit_text(f"Собрано: {g['w']}$ | Ходов: {g['s']}", reply_markup=kb.adjust(5).as_markup())
-    else:
-        conn = sqlite3.connect('loot.db'); cur = conn.cursor()
-        cur.execute("UPDATE users SET exp = exp + ? WHERE id = ?", (g['w'], uid)); conn.commit(); conn.close()
-        await c.message.edit_text(f"🏁 Итог: <b>+{g['w']}$</b>", parse_mode="HTML"); del g_m[uid]
-
-async def main():
-    init_db()
-    print("Бот запущен!")
-    await dp.start_polling(bot)
-
-if __name__ == "__main__":
-    asyncio.run(main())
+    else
